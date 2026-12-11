@@ -9,6 +9,10 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Automation;
 using System.Windows.Forms;
+using Microsoft.Win32;
+
+// 控制额度圆环与悬浮详情跟随 Codex 侧栏，或保持指定配色。
+internal enum OverlayThemePreference { FollowCodex, Light, Dark }
 
 // 外部吸附浮层：只操作自己的窗口，不修改客户端窗口或启动参数。
 internal sealed class CodexRingOverlay : IDisposable
@@ -33,8 +37,16 @@ internal sealed class CodexRingOverlay : IDisposable
     private DateTime retryIdentity=DateTime.MinValue,hoverStarted=DateTime.MinValue;
     private bool hovering,detailsDirty=true;
     private string snapshotNote;
+    // 自动模式仅保留当前 Codex 窗口最近一次可信的亮暗判断。
+    private bool? detectedDarkTheme;
+    // 亮暗配色只在结果变化时触发圆环和详情重绘。
+    private bool darkTheme;
+    // 手动模式跳过采样，自动模式按采样间隔刷新。
+    private OverlayThemePreference themePreference;
+    private DateTime nextThemeSample = DateTime.MinValue;
 
-    public CodexRingOverlay(){tracker.Interval=100;tracker.Tick+=(sender,args)=>{try{Track();}catch{dirty=true;lastBounds=Rectangle.Empty;HideBoth();}};tracker.Start();}
+    // 启动侧栏浮层并应用从托盘程序加载的主题偏好。
+    public CodexRingOverlay(OverlayThemePreference preference){SetThemePreference(preference);tracker.Interval=100;tracker.Tick+=(sender,args)=>{try{Track();}catch{dirty=true;lastBounds=Rectangle.Empty;HideBoth();}};tracker.Start();}
     public void UpdateValues(int? fiveHour,int? weekly,long? fiveResetAt,long? weekResetAt,int? resetCardCount,long? resetCardExpiresAt,long?[] expirations,string note=null){if(snapshotNote!=note){snapshotNote=note;detailsDirty=true;}if(five!=fiveHour||week!=weekly){five=fiveHour;week=weekly;dirty=true;detailsDirty=true;}if(fiveReset!=fiveResetAt||weekReset!=weekResetAt||resetCards!=resetCardCount||resetExpiry!=resetCardExpiresAt||!resetExpirations.SequenceEqual(expirations)){fiveReset=fiveResetAt;weekReset=weekResetAt;resetCards=resetCardCount;resetExpiry=resetCardExpiresAt;resetExpirations=expirations;detailsDirty=true;}}
     private void HideBoth(){if(!floating.IsDisposed)floating.Hide();if(!details.IsDisposed)details.Hide();hovering=false;}
 
@@ -46,7 +58,7 @@ internal sealed class CodexRingOverlay : IDisposable
         if(details.IsDisposed){details=new RingWindow();detailsDirty=true;}
         if(!floating.IsHandleCreated){dirty=true;lastBounds=Rectangle.Empty;}
         IntPtr active=Native.GetAncestor(Native.GetForegroundWindow(),3);
-        if(target!=IntPtr.Zero&&!Native.IsWindow(target))target=IntPtr.Zero;
+        if(target!=IntPtr.Zero&&!Native.IsWindow(target)){target=IntPtr.Zero;detectedDarkTheme=null;}
         if(active!=foreground||(DateTime.UtcNow>=retryIdentity&&(target==IntPtr.Zero||active!=target)))
         {
             if(target==IntPtr.Zero||(active!=target&&IsCodexWindow(active)))FindMainWindow(active,target==IntPtr.Zero);
@@ -68,12 +80,97 @@ internal sealed class CodexRingOverlay : IDisposable
         Size size=new Size((int)Math.Ceiling(34*scale),(int)Math.Ceiling(133*scale));
         Rectangle bounds=Place(client,nativeControls,size,scale);
         if(bounds.Top<client.Top+(int)(60*scale)){HideBoth();return;}
-        if(lastDpi!=dpi||dirty){using(var bitmap=Render(five,week,dpi))floating.SetBitmap(bitmap);lastDpi=dpi;dirty=false;}
+        TrackTheme(client,bounds,scale);
+        if(lastDpi!=dpi||dirty){using(var bitmap=Render(five,week,dpi,darkTheme))floating.SetBitmap(bitmap);lastDpi=dpi;dirty=false;}
         floating.Attach(target);
         if(bounds!=lastBounds){floating.Bounds=bounds;lastBounds=bounds;}
         if(!floating.Visible)floating.Show();
         floating.EnsureVisible(details.Handle);
         TrackHover(bounds,dpi);
+    }
+
+    // 手动选择立即更新配色；回到自动时，下个跟踪周期重新识别。
+    public void SetThemePreference(OverlayThemePreference preference)
+    {
+        themePreference = preference;
+        nextThemeSample = DateTime.MinValue;
+        if (preference != OverlayThemePreference.FollowCodex) ApplyTheme(preference == OverlayThemePreference.Dark);
+    }
+
+    // 让圆环和悬浮详情使用同一主题，下一次绘制时同步刷新。
+    private void ApplyTheme(bool useDarkTheme)
+    {
+        if (darkTheme == useDarkTheme) return;
+        darkTheme = useDarkTheme;
+        dirty = true;
+        detailsDirty = true;
+    }
+
+    // 约每秒查看一次可见侧栏。受遮挡时沿用该窗口上次成功识别的主题。
+    private void TrackTheme(Rectangle client, Rectangle bounds, float scale)
+    {
+        if (themePreference != OverlayThemePreference.FollowCodex || DateTime.UtcNow < nextThemeSample) return;
+        nextThemeSample = DateTime.UtcNow.AddSeconds(1);
+        bool? sampled = SampleSidebarTheme(target, client, bounds, scale,
+            floating.Visible ? floating.Bounds : Rectangle.Empty, details.Visible ? details.Bounds : Rectangle.Empty);
+        if (sampled.HasValue) detectedDarkTheme = sampled;
+        ApplyTheme(detectedDarkTheme ?? IsWindowsAppThemeDark());
+    }
+
+    // 侧栏尚未成功识别时，用 Windows 的应用主题作为初始配色。
+    private static bool IsWindowsAppThemeDark()
+    {
+        try
+        {
+            return Object.Equals(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+                "AppsUseLightTheme", 1), 0);
+        }
+        catch (System.Security.SecurityException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        catch (System.IO.IOException) { return false; }
+    }
+
+    // 只取圆环两侧留白的少量颜色值，跳过本程序浮层和其他窗口遮住的位置。
+    private static bool? SampleSidebarTheme(IntPtr owner, Rectangle client, Rectangle bounds, float scale,
+        Rectangle currentRing, Rectangle currentDetails)
+    {
+        IntPtr dc = Native.GetDC(IntPtr.Zero);
+        if (dc == IntPtr.Zero) return null;
+        try
+        {
+            int gutter = Math.Max(2, (int)Math.Round(3 * scale));
+            var colors = new List<Color>(6);
+            foreach (int x in new[] { bounds.Left - gutter, bounds.Right + gutter })
+            {
+                for (int row = 1; row <= 3; row++)
+                {
+                    var point = new Point(x, bounds.Top + bounds.Height * row / 4);
+                    if (!client.Contains(point) || currentRing.Contains(point) || currentDetails.Contains(point)) continue;
+                    var hit = Native.WindowFromPoint(new Native.Point { X = point.X, Y = point.Y });
+                    if (Native.GetAncestor(hit, 2) != owner) continue;
+                    uint color = Native.GetPixel(dc, point.X, point.Y);
+                    if (color != UInt32.MaxValue) colors.Add(Color.FromArgb((int)(color & 255), (int)((color >> 8) & 255), (int)((color >> 16) & 255)));
+                }
+            }
+            return ClassifySidebarTheme(colors);
+        }
+        finally { Native.ReleaseDC(IntPtr.Zero, dc); }
+    }
+
+    // 至少三个有效样本且其中三分之二亮暗一致，避免按钮和中间色导致误判。
+    private static bool? ClassifySidebarTheme(ICollection<Color> colors)
+    {
+        if (colors.Count < 3) return null;
+        int dark = 0, light = 0;
+        foreach (Color color in colors)
+        {
+            double brightness = 0.2126 * color.R + 0.7152 * color.G + 0.0722 * color.B;
+            if (brightness <= 90) dark++;
+            else if (brightness >= 165) light++;
+        }
+        if (dark * 3 >= colors.Count * 2) return true;
+        if (light * 3 >= colors.Count * 2) return false;
+        return null;
     }
 
     // 仅通过进程路径识别官方客户端，不依赖窗口标题或会话内容。
@@ -117,7 +214,7 @@ internal sealed class CodexRingOverlay : IDisposable
             try{floating.BeginInvoke(new Action(()=>{
                 candidateScanning=false;if(disposed||found==IntPtr.Zero||!Native.IsWindow(found))return;
                 if(target!=IntPtr.Zero&&target!=found&&Native.GetAncestor(Native.GetForegroundWindow(),3)!=found)return;
-                if(target!=found){target=found;nativeControls.Clear();geometrySize=Size.Empty;nextScan=DateTime.MinValue;details.Hide();hovering=false;lastBounds=Rectangle.Empty;}
+                if(target!=found){target=found;detectedDarkTheme=null;nextThemeSample=DateTime.MinValue;nativeControls.Clear();geometrySize=Size.Empty;nextScan=DateTime.MinValue;details.Hide();hovering=false;lastBounds=Rectangle.Empty;}
                 Track();
             }));}catch{candidateScanning=false;}
         });
@@ -194,7 +291,7 @@ internal sealed class CodexRingOverlay : IDisposable
         if(!hovering){hovering=true;hoverStarted=DateTime.UtcNow;}
         if((DateTime.UtcNow-hoverStarted).TotalMilliseconds<300)return;
         if(!details.IsHandleCreated)detailsDirty=true;
-        if(detailsDirty||details.Width!=(int)Math.Ceiling(236*dpi/96f)){using(var bitmap=RenderDetails(five,week,fiveReset,weekReset,resetCards,resetExpiry,resetExpirations,dpi,snapshotNote))details.SetBitmap(bitmap);detailsDirty=false;}
+        if(detailsDirty||details.Width!=(int)Math.Ceiling(236*dpi/96f)){using(var bitmap=RenderDetails(five,week,fiveReset,weekReset,resetCards,resetExpiry,resetExpirations,dpi,snapshotNote,darkTheme))details.SetBitmap(bitmap);detailsDirty=false;}
         Rectangle work=Screen.FromRectangle(bounds).WorkingArea;
         details.Bounds=DetailBounds(bounds,details.Size,work,Math.Max(4,(int)(8*dpi/96f)));
         details.Attach(target);if(!details.Visible)details.Show();details.EnsureVisible(floating.Handle);
@@ -203,28 +300,71 @@ internal sealed class CodexRingOverlay : IDisposable
     {int x=card.Right+gap;if(x+size.Width>work.Right)x=card.Left-size.Width-gap;return new Rectangle(Math.Max(work.Left,Math.Min(x,work.Right-size.Width)),Math.Max(work.Top,Math.Min(card.Top+(card.Height-size.Height)/2,work.Bottom-size.Height)),size.Width,size.Height);}
     private static string ResetText(long? timestamp){try{return timestamp.HasValue?DateTimeOffset.FromUnixTimeSeconds(timestamp.Value).ToLocalTime().ToString("MM/dd HH:mm")+" 重置":"重置时间暂不可用";}catch{return "重置时间暂不可用";}}
     private static string ExpiryText(long? timestamp){try{return timestamp.HasValue?"最近到期："+DateTimeOffset.FromUnixTimeSeconds(timestamp.Value).ToLocalTime().ToString("MM/dd HH:mm"):"到期时间暂不可用";}catch{return "到期时间暂不可用";}}
-    internal static Bitmap RenderDetails(int? five,int? week,long? fiveAt,long? weekAt,int? cards,long? expiry,long?[] expirations,int dpi,string note=null)
+
+    // 集中维护圆环和详情的表面、文字及状态色，额度渐变沿用现有节点。
+    private sealed class OverlayPalette
     {
+        public Color RingBackground, RingBorder, DetailsBackground, DetailsBorder;
+        public Color Text, SecondaryText, WarningText, FiveHourText, WeeklyText;
+        public Color Divider, Track, EmptyTrack;
+    }
+
+    private static readonly OverlayPalette LightPalette = new OverlayPalette
+    {
+        RingBackground = Color.FromArgb(238,247,250,251),
+        RingBorder = Color.FromArgb(35,82,100,116),
+        DetailsBackground = Color.FromArgb(252,255,255,255),
+        DetailsBorder = Color.FromArgb(215,224,231),
+        Text = Color.FromArgb(37,49,58),
+        SecondaryText = Color.FromArgb(83,97,107),
+        WarningText = Color.FromArgb(137,86,29),
+        FiveHourText = Color.FromArgb(17,111,166),
+        WeeklyText = Color.FromArgb(8,120,88),
+        Divider = Color.FromArgb(224,231,236),
+        Track = Color.FromArgb(219,229,233),
+        EmptyTrack = Color.FromArgb(238,181,186)
+    };
+
+    private static readonly OverlayPalette DarkPalette = new OverlayPalette
+    {
+        RingBackground = Color.FromArgb(232,39,39,39),
+        RingBorder = Color.FromArgb(160,65,65,65),
+        DetailsBackground = Color.FromArgb(252,37,37,37),
+        DetailsBorder = Color.FromArgb(91,91,91),
+        Text = Color.FromArgb(244,244,244),
+        SecondaryText = Color.FromArgb(195,198,202),
+        WarningText = Color.FromArgb(245,186,111),
+        FiveHourText = Color.FromArgb(105,182,245),
+        WeeklyText = Color.FromArgb(103,218,165),
+        Divider = Color.FromArgb(74,74,74),
+        Track = Color.FromArgb(68,68,68),
+        EmptyTrack = Color.FromArgb(213,100,110)
+    };
+
+    // 以当前主题绘制额度、重置时间及可用重置卡详情。
+    internal static Bitmap RenderDetails(int? five,int? week,long? fiveAt,long? weekAt,int? cards,long? expiry,long?[] expirations,int dpi,string note=null,bool useDarkTheme=false)
+    {
+        var palette = useDarkTheme ? DarkPalette : LightPalette;
         int lines=cards>0?Math.Max(1,expirations.Length)+(cards>expirations.Length&&expirations.Length>0?1:0):0;
         float scale=dpi/96f;int height=178+lines*17;var bitmap=new Bitmap((int)Math.Ceiling(236*scale),(int)Math.Ceiling(height*scale),PixelFormat.Format32bppPArgb);
         using(var g=Graphics.FromImage(bitmap)){
             g.Clear(Color.Transparent);g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
-            using(var shape=Round(new RectangleF(1,1,233,height-3),12)){using(var background=new SolidBrush(Color.FromArgb(252,255,255,255)))g.FillPath(background,shape);using(var border=new Pen(Color.FromArgb(215,224,231),1))g.DrawPath(border,shape);}
-            DrawText(g,"Codex 剩余额度",16,13,12,Color.FromArgb(37,49,58),true);
-            if(note!=null)DrawText(g,note,16,31,8,Color.FromArgb(176,117,39),false);
-            DrawText(g,"5 小时额度",16,45,10,Color.FromArgb(101,115,124),false);
-            DrawText(g,five.HasValue?five+"%":"—",174,41,18,Color.FromArgb(36,148,214),true);
-            DrawText(g,ResetText(fiveAt),16,66,9,Color.FromArgb(101,115,124),false);
-            using(var pen=new Pen(Color.FromArgb(233,238,242)))g.DrawLine(pen,16,88,220,88);
-            DrawText(g,"每周额度",16,99,10,Color.FromArgb(101,115,124),false);
-            DrawText(g,week.HasValue?week+"%":"—",174,95,18,Color.FromArgb(26,170,109),true);
-            DrawText(g,ResetText(weekAt),16,122,9,Color.FromArgb(101,115,124),false);
-            using(var pen=new Pen(Color.FromArgb(233,238,242)))g.DrawLine(pen,16,143,220,143);
-            DrawText(g,cards>0?"可用重置卡："+cards.Value+" 张":cards==0?"暂无可用重置卡":"重置卡信息暂不可用",16,153,9,Color.FromArgb(101,115,124),false);
+            using(var shape=Round(new RectangleF(1,1,233,height-3),12)){using(var background=new SolidBrush(palette.DetailsBackground))g.FillPath(background,shape);using(var border=new Pen(palette.DetailsBorder,1))g.DrawPath(border,shape);}
+            DrawText(g,"Codex 剩余额度",16,13,12,palette.Text,true);
+            if(note!=null)DrawText(g,note,16,31,8,palette.WarningText,false);
+            DrawText(g,"5 小时额度",16,45,10,palette.SecondaryText,false);
+            DrawText(g,five.HasValue?five+"%":"—",174,41,18,palette.FiveHourText,true);
+            DrawText(g,ResetText(fiveAt),16,66,9,palette.SecondaryText,false);
+            using(var pen=new Pen(palette.Divider))g.DrawLine(pen,16,88,220,88);
+            DrawText(g,"每周额度",16,99,10,palette.SecondaryText,false);
+            DrawText(g,week.HasValue?week+"%":"—",174,95,18,palette.WeeklyText,true);
+            DrawText(g,ResetText(weekAt),16,122,9,palette.SecondaryText,false);
+            using(var pen=new Pen(palette.Divider))g.DrawLine(pen,16,143,220,143);
+            DrawText(g,cards>0?"可用重置卡："+cards.Value+" 张":cards==0?"暂无可用重置卡":"重置卡信息暂不可用",16,153,9,palette.SecondaryText,false);
             if(cards>0){
-                for(int index=0;index<expirations.Length;index++)DrawText(g,"第 "+(index+1)+" 张："+ExpiryText(expirations[index]).Replace("最近到期：","")+ (expirations[index].HasValue?" 到期":""),16,172+index*17,8.5f,Color.FromArgb(119,130,139),false);
-                if(expirations.Length==0)DrawText(g,"到期信息暂不可用",16,172,8.5f,Color.FromArgb(119,130,139),false);
-                else if(cards>expirations.Length)DrawText(g,"其余 "+(cards.Value-expirations.Length)+" 张到期信息未返回",16,172+expirations.Length*17,8.5f,Color.FromArgb(119,130,139),false);
+                for(int index=0;index<expirations.Length;index++)DrawText(g,"第 "+(index+1)+" 张："+ExpiryText(expirations[index]).Replace("最近到期：","")+ (expirations[index].HasValue?" 到期":""),16,172+index*17,8.5f,palette.SecondaryText,false);
+                if(expirations.Length==0)DrawText(g,"到期信息暂不可用",16,172,8.5f,palette.SecondaryText,false);
+                else if(cards>expirations.Length)DrawText(g,"其余 "+(cards.Value-expirations.Length)+" 张到期信息未返回",16,172+expirations.Length*17,8.5f,palette.SecondaryText,false);
             }
         }return bitmap;
     }
@@ -232,15 +372,16 @@ internal sealed class CodexRingOverlay : IDisposable
     {using(var font=new Font("Microsoft YaHei UI",size,bold?FontStyle.Bold:FontStyle.Regular,GraphicsUnit.Pixel))using(var brush=new SolidBrush(color))g.DrawString(text,font,brush,x,y);}
 
     // 保留原来上下两个独立圆环、百分数和 5h/周额度标签，按实际 DPI 绘制透明像素。
-    internal static Bitmap Render(int? five,int? week,int dpi)
+    internal static Bitmap Render(int? five,int? week,int dpi,bool useDarkTheme=false)
     {
+        var palette = useDarkTheme ? DarkPalette : LightPalette;
         float scale=dpi/96f;var bitmap=new Bitmap((int)Math.Ceiling(34*scale),(int)Math.Ceiling(133*scale),PixelFormat.Format32bppPArgb);
         using(var g=Graphics.FromImage(bitmap)){
             g.Clear(Color.Transparent);g.ScaleTransform(scale,scale);g.SmoothingMode=SmoothingMode.AntiAlias;g.TextRenderingHint=System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
             using(var path=Round(new RectangleF(0.5f,0.5f,33,132),10)){
-                using(var background=new SolidBrush(Color.FromArgb(220,247,250,251)))g.FillPath(background,path);
-                using(var border=new Pen(Color.FromArgb(35,82,100,116),0.8f))g.DrawPath(border,path);}
-            Meter(g,7,five,"5h额度");Meter(g,70,week,"周额度");
+                using(var background=new SolidBrush(palette.RingBackground))g.FillPath(background,path);
+                using(var border=new Pen(palette.RingBorder,0.8f))g.DrawPath(border,path);}
+            Meter(g,7,five,"5h额度",palette);Meter(g,70,week,"周额度",palette);
         }return bitmap;
     }
     // 按用户确认的节点插值：中间蓝色区间保留原有 60% 蓝色。
@@ -254,14 +395,15 @@ internal sealed class CodexRingOverlay : IDisposable
             (int)Math.Floor(ColorStops[index-1,2]+(ColorStops[index,2]-ColorStops[index-1,2])*ratio+0.5),
             (int)Math.Floor(ColorStops[index-1,3]+(ColorStops[index,3]-ColorStops[index-1,3])*ratio+0.5));
     }
-    private static void Meter(Graphics g,int top,int? value,string label)
+    // 用主题色绘制轨道和标签，通过既有渐变与数值共同表达剩余额度。
+    private static void Meter(Graphics g,int top,int? value,string label,OverlayPalette palette)
     {
         Color color=value.HasValue?MeterColor(value.Value):Color.FromArgb(144,158,168);
-        using(var track=new Pen(value==0?Color.FromArgb(238,181,186):Color.FromArgb(219,229,233),3.3f))g.DrawEllipse(track,5,top,24,24);
+        using(var track=new Pen(value==0?palette.EmptyTrack:palette.Track,3.3f))g.DrawEllipse(track,5,top,24,24);
         if(value.HasValue&&value.Value>0)using(var pen=new Pen(color,3.3f)){pen.StartCap=LineCap.Round;pen.EndCap=LineCap.Round;g.DrawArc(pen,5,top,24,24,-90,Math.Min(100,Math.Max(0,value.Value))*3.6f);}
         using(var alignment=new StringFormat {Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center}){
-            using(var font=new Font("Microsoft YaHei UI",11,FontStyle.Bold,GraphicsUnit.Pixel))using(var brush=new SolidBrush(Color.FromArgb(37,49,58)))g.DrawString(value.HasValue?value.Value+"%":"—",font,brush,new RectangleF(0,top+29,34,15),alignment);
-            using(var font=new Font("Microsoft YaHei UI",7.5f,FontStyle.Regular,GraphicsUnit.Pixel))using(var brush=new SolidBrush(Color.FromArgb(101,115,124)))g.DrawString(label,font,brush,new RectangleF(0,top+44,34,11),alignment);
+            using(var font=new Font("Microsoft YaHei UI",11,FontStyle.Bold,GraphicsUnit.Pixel))using(var brush=new SolidBrush(palette.Text))g.DrawString(value.HasValue?value.Value+"%":"—",font,brush,new RectangleF(0,top+29,34,15),alignment);
+            using(var font=new Font("Microsoft YaHei UI",7.5f,FontStyle.Regular,GraphicsUnit.Pixel))using(var brush=new SolidBrush(palette.SecondaryText))g.DrawString(label,font,brush,new RectangleF(0,top+44,34,11),alignment);
         }
     }
     private static GraphicsPath Round(RectangleF r,float radius){var p=new GraphicsPath();float d=radius*2;p.AddArc(r.Left,r.Top,d,d,180,90);p.AddArc(r.Right-d,r.Top,d,d,270,90);p.AddArc(r.Right-d,r.Bottom-d,d,d,0,90);p.AddArc(r.Left,r.Bottom-d,d,d,90,90);p.CloseFigure();return p;}
@@ -271,6 +413,7 @@ internal sealed class CodexRingOverlay : IDisposable
     internal static void SelfTest(string directory)
     {
         System.IO.Directory.CreateDirectory(directory);
+        TestThemes(directory);
         // 宠物同进程且含一排按钮：不能替换有纵向导航栏的客户端窗口。
         var mainSidebar=new[]{new Rectangle(8,20,36,36),new Rectangle(8,110,36,36)};
         var petButtons=new[]{new Rectangle(4,30,20,20),new Rectangle(28,30,20,20)};
@@ -342,7 +485,42 @@ internal sealed class CodexRingOverlay : IDisposable
             if((Native.GetWindowLong(ring.Handle,-20)&8)!=0||(Native.GetWindowLong(popup.Handle,-20)&8)!=0)throw new Exception("浮层意外变为全局置顶");
         }
         if(Native.GetForegroundWindow()!=foregroundBefore)throw new Exception("浮层层级校正抢占焦点");
-        System.IO.File.WriteAllText(System.IO.Path.Combine(directory,"overlay-test.txt"),"PASS: original style, layered/click-through/no-activate, DPI/geometry/hover, native visibility restoration; background owner attachment, cover/ring/tooltip Z order, no TopMost promotion, foreground unchanged. Only synthetic windows; no Codex interaction.");
+        System.IO.File.WriteAllText(System.IO.Path.Combine(directory,"overlay-test.txt"),"PASS: theme detection, light/dark rendering, layered/click-through/no-activate, DPI/geometry/hover, visibility restoration, owner attachment, Z order, foreground unchanged. Only synthetic windows; no Codex interaction.");
+    }
+
+    // 用受控样本检查亮暗判断、遮挡回退和两种配色在不同 DPI 下的位图输出。
+    private static void TestThemes(string directory)
+    {
+        var dark = Color.FromArgb(25,27,28);
+        var light = Color.FromArgb(245,246,247);
+        if (ClassifySidebarTheme(new[]{dark,dark,dark,dark,light,light}) != true ||
+            ClassifySidebarTheme(new[]{light,light,light,light,dark,dark}) != false ||
+            ClassifySidebarTheme(new[]{dark,dark,light,light,Color.Gray}) != null ||
+            ClassifySidebarTheme(new[]{dark,dark}) != null ||
+            ClassifySidebarTheme(new Color[0]) != null)
+            throw new Exception("侧栏主题采样判定");
+
+        foreach (int dpi in new[]{96,120,144})
+        {
+            using(var ringLight = Render(92,66,dpi))
+            using(var ringDark = Render(92,66,dpi,true))
+            using(var detailsLight = RenderDetails(92,66,null,null,0,null,new long?[0],dpi,"更新延迟"))
+            using(var detailsDark = RenderDetails(92,66,null,null,0,null,new long?[0],dpi,"更新延迟",true))
+            {
+                if (ringLight.Size != ringDark.Size || detailsLight.Size != detailsDark.Size ||
+                    ringLight.GetPixel(ringLight.Width/2,ringLight.Height/2).R < 220 ||
+                    ringDark.GetPixel(ringDark.Width/2,ringDark.Height/2).R > 60 ||
+                    detailsLight.GetPixel(detailsLight.Width/2,detailsLight.Height-12).R < 220 ||
+                    detailsDark.GetPixel(detailsDark.Width/2,detailsDark.Height-12).R > 60 ||
+                    ringDark.GetPixel(0,0).A != 0 || detailsDark.GetPixel(0,0).A != 0)
+                    throw new Exception("主题切换应更新圆环和详情配色并保留布局及透明边角");
+                if (dpi == 144)
+                {
+                    ringDark.Save(System.IO.Path.Combine(directory,"overlay-dark.png"));
+                    detailsDark.Save(System.IO.Path.Combine(directory,"hover-dark.png"));
+                }
+            }
+        }
     }
 
     // 原生分层工具窗口：不激活、不进任务栏、鼠标穿透，不设置系统级 TopMost。
@@ -398,6 +576,7 @@ internal sealed class CodexRingOverlay : IDisposable
         [DllImport("user32.dll")] public static extern IntPtr GetDC(IntPtr window);
         [DllImport("user32.dll")] public static extern int ReleaseDC(IntPtr window,IntPtr dc);
         [DllImport("gdi32.dll")] public static extern IntPtr CreateCompatibleDC(IntPtr dc);
+        [DllImport("gdi32.dll")] public static extern uint GetPixel(IntPtr dc,int x,int y);
         [DllImport("gdi32.dll")] public static extern IntPtr SelectObject(IntPtr dc,IntPtr value);
         [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr value);
         [DllImport("gdi32.dll")] public static extern bool DeleteDC(IntPtr dc);
