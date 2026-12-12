@@ -29,8 +29,8 @@ internal sealed partial class UsageCardManager : Form
     private readonly NotifyIcon tray = new NotifyIcon();
     private readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
     private readonly ToolStripMenuItem fiveItem = new ToolStripMenuItem(), weekItem = new ToolStripMenuItem(), autoItem = new ToolStripMenuItem("开机自启"), sidebarItem = new ToolStripMenuItem("侧栏用量卡");
-    // 托盘子菜单显示当前侧栏主题偏好，并提供手动切换入口。
-    private readonly ToolStripMenuItem overlayThemeItem = new ToolStripMenuItem("侧栏主题");
+    // 托盘子菜单显示当前额度条主题偏好，并提供手动切换入口。
+    private readonly ToolStripMenuItem overlayThemeItem = new ToolStripMenuItem("额度条主题");
     // 保留用户选择；首次运行或旧版配置默认跟随 Codex。
     private OverlayThemePreference overlayTheme;
     private readonly EventWaitHandle showEvent;
@@ -145,7 +145,7 @@ internal sealed partial class UsageCardManager : Form
         try { WriteOverlayTheme(SettingsPath, preference); }
         catch (Exception)
         {
-            MessageBox.Show("请检查程序目录的写入权限和 settings.json 的格式。", "无法保存侧栏主题", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            MessageBox.Show("请检查程序目录的写入权限和 settings.json 的格式。", "无法保存额度条主题", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             return;
         }
         overlayTheme = preference;
@@ -284,7 +284,7 @@ internal sealed partial class UsageCardManager : Form
                     if(!form.tray.Visible||form.tray.Icon==null||!form.tray.ContextMenuStrip.Items.Contains(form.updateItem))throw new Exception("托盘或更新菜单未创建");
                     if(!form.tray.ContextMenuStrip.Items.Contains(form.overlayThemeItem)||form.overlayThemeItem.DropDownItems.Count!=3||
                         !Object.Equals(form.overlayThemeItem.DropDownItems.OfType<ToolStripMenuItem>().Single(item=>item.Checked).Tag,OverlayThemePreference.FollowCodex))
-                        throw new Exception("侧栏主题菜单缺失或默认项错误");
+                        throw new Exception("额度条主题菜单缺失或默认项错误");
                     var close=new FormClosingEventArgs(CloseReason.UserClosing,false);form.OnFormClosing(close);
                     if(!close.Cancel||!form.tray.Visible)throw new Exception("关闭窗口错误地退出托盘");
                     if(form.worker!=null)throw new Exception("自检不应启动采集");
