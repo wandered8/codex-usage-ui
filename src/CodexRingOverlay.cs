@@ -13,7 +13,7 @@ using Microsoft.Win32;
 // 控制标题栏额度条及详情的配色。
 internal enum OverlayThemePreference { FollowCodex, Light, Dark }
 
-// 在 Codex 标题栏展示额度，悬停预览详情，点击可保持展开。
+// 在 Codex 标题栏展示额度，悬停预览详情，点击可保持展开 10 秒。
 internal sealed class CodexRingOverlay : IDisposable
 {
     private readonly System.Windows.Forms.Timer tracker = new System.Windows.Forms.Timer();
@@ -96,13 +96,13 @@ internal sealed class CodexRingOverlay : IDisposable
         }
     }
 
-    // 点击立即打开并固定详情，同一操作也可由辅助技术触发。
+    // 点击立即打开并固定详情 10 秒，同一操作也可由辅助技术触发。
     private OverlayWindow CreateStrip()
     {
         var window = new OverlayWindow(true);
         window.ToggleRequested += (sender, args) =>
         {
-            SetExpanded(hover.TogglePinned());
+            SetExpanded(hover.TogglePinned(hoverClock.ElapsedMilliseconds));
             TrackSafely();
         };
         return window;
@@ -246,7 +246,8 @@ internal sealed class CodexRingOverlay : IDisposable
         }
         long now = hoverClock.ElapsedMilliseconds;
         if (now < nextLayerCheck) return;
-        nextLayerCheck = now + 150;
+        // 正常时降低采样频率，疑似被遮挡时在下一帧复核。
+        nextLayerCheck = now + 120;
 
         int y = bounds.Top + bounds.Height / 2;
         var first = Native.WindowFromPoint(new Native.Point { X = bounds.Left + bounds.Width / 4, Y = y });
@@ -256,9 +257,13 @@ internal sealed class CodexRingOverlay : IDisposable
             obscuredFrames = 0;
             return;
         }
-        if (++obscuredFrames < 2) return;
+        if (++obscuredFrames < 2)
+        {
+            nextLayerCheck = now;
+            return;
+        }
         obscuredFrames = 0;
-        nextLayerCheck = now + 1200;
+        // 修复后按正常频率继续检查，避免窗口连续调整层级时长时间丢失额度条。
         // 不改变其他应用或 Codex 本身的层级，也不会把浮层设为全局置顶。
         if (Native.GetAncestor(Native.GetForegroundWindow(), 2) != target) return;
         if (floating.RaiseWithoutActivation())
@@ -339,15 +344,23 @@ internal sealed class CodexRingOverlay : IDisposable
         SetExpanded(hover.Observe(overStrip, overDetails, hoverClock.ElapsedMilliseconds));
     }
 
-    // 快速悬停预览，点击可固定详情。手动关闭后等鼠标移开，避免立即被悬停重新打开。
+    // 快速悬停预览，点击可固定详情。关闭后等鼠标移开，避免立即被悬停重新打开。
     private sealed class HoverDelay
     {
         private long? entryTime, exitTime;
-        private bool isOpen, pinned, waitForPointerExit;
+        // 点击固定的截止时间，使用单调时钟毫秒值，空值表示未固定。
+        private long? pinnedUntil;
+        private bool isOpen, waitForPointerExit;
 
         public bool Observe(bool overStrip, bool overDetails, long elapsedMilliseconds)
         {
-            if (pinned) return true;
+            if (pinnedUntil.HasValue)
+            {
+                if (elapsedMilliseconds < pinnedUntil.Value) return true;
+                Reset();
+                waitForPointerExit = overStrip;
+                return false;
+            }
             if (waitForPointerExit)
             {
                 if (overStrip) return false;
@@ -374,11 +387,13 @@ internal sealed class CodexRingOverlay : IDisposable
             return isOpen;
         }
 
-        public bool TogglePinned()
+        // 单击固定 10 秒，期间再次单击可提前收起。
+        public bool TogglePinned(long elapsedMilliseconds)
         {
-            bool shouldPin = !pinned;
+            bool shouldPin = !pinnedUntil.HasValue || elapsedMilliseconds >= pinnedUntil.Value;
             Reset();
-            isOpen = pinned = shouldPin;
+            if (shouldPin) pinnedUntil = elapsedMilliseconds + 10000;
+            isOpen = shouldPin;
             waitForPointerExit = !shouldPin;
             return isOpen;
         }
@@ -386,7 +401,8 @@ internal sealed class CodexRingOverlay : IDisposable
         public void Reset()
         {
             entryTime = exitTime = null;
-            isOpen = pinned = waitForPointerExit = false;
+            pinnedUntil = null;
+            isOpen = waitForPointerExit = false;
         }
     }
 
@@ -704,6 +720,8 @@ internal sealed class CodexRingOverlay : IDisposable
     {
         public Color DetailsBackground, DetailsBorder;
         public Color Text, SecondaryText, WarningText;
+        // 三类标题使用固定分类色，与随余额变化的百分比独立。
+        public Color FiveHeading, WeekHeading, CardHeading;
         public Color Divider, RingTrack, EmptyRingTrack;
     }
 
@@ -711,6 +729,9 @@ internal sealed class CodexRingOverlay : IDisposable
     {
         DetailsBackground = Color.White,
         DetailsBorder = Color.FromArgb(215,224,231),
+        FiveHeading = Color.FromArgb(23,91,170),
+        WeekHeading = Color.FromArgb(112,61,163),
+        CardHeading = Color.FromArgb(0,112,91),
         Text = Color.FromArgb(37,49,58),
         SecondaryText = Color.FromArgb(83,97,107),
         WarningText = Color.FromArgb(137,86,29),
@@ -723,6 +744,9 @@ internal sealed class CodexRingOverlay : IDisposable
     {
         DetailsBackground = Color.FromArgb(26,26,26),
         DetailsBorder = Color.FromArgb(55,56,58),
+        FiveHeading = Color.FromArgb(132,193,255),
+        WeekHeading = Color.FromArgb(204,168,255),
+        CardHeading = Color.FromArgb(99,221,191),
         Text = Color.FromArgb(244,244,244),
         SecondaryText = Color.FromArgb(195,198,202),
         WarningText = Color.FromArgb(245,186,111),
@@ -759,7 +783,7 @@ internal sealed class CodexRingOverlay : IDisposable
         using (var g = Graphics.FromImage(bitmap))
         using (var format = new StringFormat(StringFormat.GenericTypographic))
         using (var title = new Font("Microsoft YaHei UI", Pixels(15, dpi), FontStyle.Bold, GraphicsUnit.Pixel))
-        using (var body = new Font("Microsoft YaHei UI", Pixels(13, dpi), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var body = new Font("Microsoft YaHei UI", Pixels(13, dpi), FontStyle.Bold, GraphicsUnit.Pixel))
         using (var secondary = new Font("Microsoft YaHei UI", Pixels(12, dpi), FontStyle.Regular, GraphicsUnit.Pixel))
         using (var value = new Font("Microsoft YaHei UI", Pixels(22, dpi), FontStyle.Bold, GraphicsUnit.Pixel))
         {
@@ -780,12 +804,12 @@ internal sealed class CodexRingOverlay : IDisposable
             if (note != null)
                 DrawDetailText(g, note, left, Pixels(37, dpi), secondary, palette.WarningText, format);
 
-            DrawQuotaRow(g, "5 小时额度", five, fiveAt, firstRow, dpi, left, right, body, secondary, value, palette, format);
-            DrawQuotaRow(g, "每周额度", week, weekAt, firstRow + 54, dpi, left, right, body, secondary, value, palette, format);
+            DrawQuotaRow(g, "5 小时额度", five, fiveAt, firstRow, dpi, left, right, body, secondary, value, palette, palette.FiveHeading, format);
+            DrawQuotaRow(g, "每周额度", week, weekAt, firstRow + 54, dpi, left, right, body, secondary, value, palette, palette.WeekHeading, format);
 
             string cardSummary = cards > 0 ? "可用重置卡：" + cards.Value + " 张" :
                 cards == 0 ? "暂无可用重置卡" : "重置卡信息暂不可用";
-            DrawDetailText(g, cardSummary, left, Pixels(firstRow + 111, dpi), body, palette.Text, format);
+            DrawDetailText(g, cardSummary, left, Pixels(firstRow + 111, dpi), body, palette.CardHeading, format);
             if (cards > 0)
             {
                 int row = firstRow + 134;
@@ -808,9 +832,9 @@ internal sealed class CodexRingOverlay : IDisposable
 
     // 额度百分比右对齐，颜色与标题栏的进度圆环对应。
     private static void DrawQuotaRow(Graphics g, string label, int? percent, long? resetAt, int row, int dpi, int left,
-        int right, Font body, Font secondary, Font value, OverlayPalette palette, StringFormat format)
+        int right, Font body, Font secondary, Font value, OverlayPalette palette, Color heading, StringFormat format)
     {
-        DrawDetailText(g, label, left, Pixels(row, dpi), body, palette.Text, format);
+        DrawDetailText(g, label, left, Pixels(row, dpi), body, heading, format);
         DrawDetailText(g, ResetText(resetAt), left, Pixels(row + 23, dpi), secondary, palette.SecondaryText, format);
         format.Alignment = StringAlignment.Far;
         Color accent = percent.HasValue ? MeterColor(percent.Value) : palette.SecondaryText;
@@ -1034,17 +1058,22 @@ internal sealed class CodexRingOverlay : IDisposable
             state.Observe(false, false, 700))
             throw new Exception("经过间距时应保持显示，离开后自动收起");
         state.Observe(true, false, 800);
-        if (!state.TogglePinned() || !state.Observe(false, false, 1500))
+        if (!state.TogglePinned(850) || !state.Observe(false, false, 1500))
             throw new Exception("单击应立即显示并固定详情");
-        if (state.TogglePinned() || state.Observe(true, false, 2600) || state.Observe(true, false, 3000))
+        if (state.TogglePinned(2500) || state.Observe(true, false, 2600) || state.Observe(true, false, 3000))
             throw new Exception("再次点击应收起详情，停留原地时不重新打开");
         state.Observe(false, false, 3100);
         if (state.Observe(true, false, 3200) || !state.Observe(true, false, 3320) ||
-            !state.TogglePinned() || !state.Observe(false, false, 4000))
+            !state.TogglePinned(3400) || !state.Observe(false, false, 4000))
             throw new Exception("悬停已展开时点击应固定详情");
         state.Reset();
         if (state.Observe(false, false, 4500))
             throw new Exception("切换窗口应清除固定状态");
+        if (!state.TogglePinned(5000) || !state.Observe(false, true, 14999) ||
+            state.Observe(true, false, 15000) || state.Observe(true, false, 15300) ||
+            state.Observe(false, false, 15400) || state.Observe(true, false, 15500) ||
+            !state.Observe(true, false, 15620))
+            throw new Exception("固定满 10 秒收起，移出后可重新悬停");
     }
 
     // 验证短暂不可见不会隐藏浮层，真实的持续隐藏会收起。
