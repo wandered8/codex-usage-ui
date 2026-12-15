@@ -23,7 +23,7 @@ internal sealed partial class UsageCardManager
     private int hoveredDay=-1;
     private readonly Color ink=Color.FromArgb(30,36,46), muted=Color.FromArgb(107,114,128), accent=Color.FromArgb(8,145,178);
 
-    private const string PricingVerifiedDate="2026-11-18";
+    private const string PricingVerifiedDate="2026-12-15";
 
     // 官方标准短上下文文本价格，单位 USD / 100万 Token。
     // 来源：https://developers.openai.com/api/docs/pricing；不将其他模型或服务档位自动映射为这些价格。
@@ -33,6 +33,7 @@ internal sealed partial class UsageCardManager
         public ModelPrice(decimal input,decimal cachedInput,decimal output){InputPerMillion=input;CachedInputPerMillion=cachedInput;OutputPerMillion=output;}
     }
     private static readonly Dictionary<string,ModelPrice> ModelPrices=new Dictionary<string,ModelPrice>(StringComparer.Ordinal) {
+        {"gpt-6.3-astra",new ModelPrice(8m,0.40m,40m)},
         {"gpt-6.2-astra",new ModelPrice(8m,0.40m,40m)},
         {"gpt-6.2-sol",new ModelPrice(2m,0.10m,10m)},
         {"gpt-6.1-sol",new ModelPrice(2m,0.10m,10m)},
@@ -239,6 +240,10 @@ internal sealed partial class UsageCardManager
     {
         var sol=new TokenRow {model="gpt-6.1-sol",input=1000000,cached=800000,output=100000};
         var terra=new TokenRow {model="gpt-6.1-terra",input=1000000,cached=800000,output=100000};
+        // 分别验证新模型的普通输入、缓存命中和输出费用。
+        if(EstimateCost(new TokenRow {model="gpt-6.3-astra",input=1000000})!=8m
+            ||EstimateCost(new TokenRow {model="gpt-6.3-astra",input=1000000,cached=1000000})!=0.40m
+            ||EstimateCost(new TokenRow {model="gpt-6.3-astra",output=1000000})!=40m)throw new Exception("GPT-6.3 Astra 模型单价错误");
         var astra62=new TokenRow {model="gpt-6.2-astra",input=1000000,cached=800000,output=100000};
         var sol62=new TokenRow {model="gpt-6.2-sol",input=1000000,cached=800000,output=100000};
         var unknown=new TokenRow {model="not-priced",input=1000000};
@@ -255,7 +260,7 @@ internal sealed partial class UsageCardManager
             if(form.table.Columns.Count!=7||form.table.Rows[0].Cells[6].ToolTipText.IndexOf("普通输入",StringComparison.Ordinal)<0)throw new Exception("金额列或计价详情缺失");
             form.periodBox.SelectedIndex=0;if(form.selectedRows.Count!=1||CostSummary(form.selectedRows,4)=="待定价")throw new Exception("金额未跟随日期筛选");
         }
-        File.WriteAllText(report,"PASS: model rates including GPT-6.2 Astra and Sol, input/cache/output split, all-cache, no-cache, zero, unknown/partial pricing, invalid counts, tiny amounts, cost column/details and date filtering.");
+        File.WriteAllText(report,"PASS: model rates including GPT-6.3 Astra, GPT-6.2 Astra and Sol, input/cache/output split, all-cache, no-cache, zero, unknown/partial pricing, invalid counts, tiny amounts, cost column/details and date filtering.");
     }
 
     // 预览数据仅用于离屏布局检查，不会写入真实统计文件。
